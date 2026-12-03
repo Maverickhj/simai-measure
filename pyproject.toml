@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "simai-measure"
-version = "2.0.0"
-description = "Low-perturbation real-hardware measurement, NUMA launching, and SimAI trace/capture harness for distributed LLM/VLM training."
+version = "2.1.0"
+description = "Low-perturbation real-hardware measurement, NUMA launching, and profile-based SimAI workload generation harness."
 readme = "README.md"
 requires-python = ">=3.10"
 
@@ -13,6 +13,8 @@ requires-python = ">=3.10"
 simai-env-audit = "simai_measure.env_audit:main"
 simai-numa-exec = "simai_measure.numa_rank_exec:main"
 simai-parse-nsys-sym = "simai_measure.parse_nsys_sym:main"
+simai-profile-wlgen = "simai_measure.profile_workload_gen.cli:main"
+simai-check-ns3 = "simai_measure.profile_workload_gen.check_ns3_flows:main"
 
 [tool.setuptools.packages.find]
 include = ["simai_measure*"]

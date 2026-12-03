@@ -8,6 +8,7 @@
 - 冻结输入五档分层采集框架：`baseline` / `light_ts` / `nsys_sym` / `shape` / `timing`，含 `pre-FB barrier`、GA 逐微批切片、GDN Zero-D2H 图安全兼容与 `vision_recompute` 归因（`frozen_step.py`、`train_capture.py`、`compat_gdn_zero_d2h.py`）
 - 单/双路 TP4 隔离调度与本地 NVMe → NAS/CPFS 原子归档脚本（`scripts/run_train.sh`）
 - 对称 CUPTI（`nsys_sym`）SQLite 机理自动解析器（`parse_nsys_sym.py`）
+- **Profile-based SimAI Workload 生成、GA 展开、双后端回放与流级校验器（`profile_workload_gen/`）**
 
 ---
 
@@ -18,13 +19,18 @@ simai-measure/
 ├── README.md
 ├── pyproject.toml
 ├── simai_measure/
-│   ├── __init__.py               # 版本号 (__version__ = "2.0.0")
+│   ├── __init__.py               # 版本号 (__version__ = "2.1.0")
 │   ├── env_audit.py              # [A1] 112 核 IPC 扫描 + 安全清场 gpu_tensor_bench/gpu_burn
 │   ├── numa_rank_exec.py         # [A2] 动态拓扑 Rank 感知 NUMA 绑核启动器（默认 local_wide）
 │   ├── compat_gdn_zero_d2h.py    # [A3] GDN Zero-D2H 图安全兼容补丁（原生支持时自动跳过）
 │   ├── frozen_step.py            # [A3] 统一冻结步封装与多档采集（Megatron-Bridge step_func 入口）
 │   ├── train_capture.py          # [A3] shape/timing 轨迹归属（含 NVTX 转义与 recompute joint_bwd 修复）
 │   ├── parse_nsys_sym.py         # [A5] 通用对称 CUPTI SQLite 机理分析 CLI
+│   ├── profile_workload_gen/     # [B3/B4] Profile -> parsed-profile -> workload -> 双后端回放 -> check
+│   │   ├── encode.py             # parsed-profile 转 GA=1 SimAI workload.txt（含 M1 守恒）
+│   │   ├── replay.py             # GA 显式展开 + 优化版 ns-3 (-t 1) / Analytical 本地 overlay 回放
+│   │   ├── check_ns3_flows.py    # 层/计算/流/字节守恒 + 16-bit 源端口回绕 FIFO 4-tuple 校验
+│   │   └── cli.py                # 统一 CLI: parse / encode / fold / replay / check
 │   ├── build_cases.py            # 冻结 packed sequence 构造与 manifest 校验
 │   ├── packs.py                  # 冻结 pack.pt 读写与视觉容器重建
 │   ├── model_checks.py           # 首步输入回执与跨 rank 一致性断言
@@ -126,6 +132,28 @@ python3 -m simai_measure.parse_nsys_sym \
 python3 -m simai_measure.parse_nsys_sym \
   --manifest /tmp/nsys_manifest.json \
   --out /tmp/nsys_sym_summary.json
+```
+
+### 5. Profile-based Workload 生成、双后端回放与校验（`profile_workload_gen`）
+
+默认自动使用已持久化的优化版 ns-3 二进制（`builds/simai/simai-ns3-1028f6e-v2.30-optimized-mtp`，单机 `-t 1` 并拷至 `/tmp` 执行）、冻结 `SimAI_analytical`（`builds/simai/simai-analytical-1028f6e-frozen`）和冻结拓扑（`assets/topos/T1-l20y-4gpu-4plane.topo`）：
+
+```bash
+# 1. 从单微批编码目录展开 GA=1(native+folded)/4/8/16 workload
+python3 -m simai_measure.profile_workload_gen fold \
+  --src /opt/train_sim/runs/<run-id>/ledgers/gsm8k-4096/replay/diagnostics/rank-0 \
+  --out-root /tmp/simai-out/gsm8k-4096 \
+  --case gsm8k-4096 --gas 1,4,8,16 --include-native
+
+# 2. 双后端回放（自动使用优化版 ns-3 -t 1 本地 /tmp 执行）
+python3 -m simai_measure.profile_workload_gen replay \
+  --replay-dir /tmp/simai-out/gsm8k-4096/ga1_native /tmp/simai-out/gsm8k-4096/ga1 \
+  --backends analytical,ns3 --threads 1 --workers 2
+
+# 3. 层/计算/流/字节守恒与 16-bit 源端口回绕 FIFO 校验 + 0.000 us 转码等价核验
+python3 -m simai_measure.profile_workload_gen check \
+  --replay-dir /tmp/simai-out/gsm8k-4096/ga1 \
+  --control-native-dir /tmp/simai-out/gsm8k-4096/ga1_native
 ```
 
 ---
