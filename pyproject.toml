@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "simai-measure"
+version = "2.0.0"
+description = "Low-perturbation real-hardware measurement, NUMA launching, and SimAI trace/capture harness for distributed LLM/VLM training."
+readme = "README.md"
+requires-python = ">=3.10"
+
+[project.scripts]
+simai-env-audit = "simai_measure.env_audit:main"
+simai-numa-exec = "simai_measure.numa_rank_exec:main"
+simai-parse-nsys-sym = "simai_measure.parse_nsys_sym:main"
+
+[tool.setuptools.packages.find]
+include = ["simai_measure*"]
