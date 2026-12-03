@@ -99,6 +99,8 @@ SIMAI_NUMA_MODE=local_wide \
 | `cross_r2` | rank 2 整进程绑远端 NUMA，其余本地 | 因果分离对照（C1） |
 | `split_r2` | 全卡本地启动，仅把 `pt_autograd_<r>` 拆至远端 NUMA | 线程撕裂因果反证（C2） |
 
+`SIMAI_NUMA_MEMBIND=on|off`独立控制内存策略，默认`on`。`off`只跳过内存绑定，CPU亲和性不变，并继承父进程内存策略；不代表强制解除已有绑定。`unbound`仍继承。numactl/syscall两条路径一致，显式绑定失败不降级；训练记录请求、应用与实际查询结果，查询不可用时明确为unknown。
+
 ### 3. 运行标准化 TP4 实测（`scripts/run_train.sh`）
 
 在容器（`minimind-megatron-bridge-8gpu`）内运行，自动完成 slot 缓存隔离、`nvidia-smi dmon` 采样、本地 NVMe `/tmp` 运行、端到端完整性校验与原子归档：
@@ -155,6 +157,58 @@ python3 -m simai_measure.profile_workload_gen check \
   --replay-dir /tmp/simai-out/gsm8k-4096/ga1 \
   --control-native-dir /tmp/simai-out/gsm8k-4096/ga1_native
 ```
+
+Analytical实测表回放在支持该参数的运行包上启用：
+
+```bash
+python3 -m simai_measure.profile_workload_gen replay \
+  --replay-dir /path/to/new-replay-dir --backends analytical \
+  --analytical-bundle /path/to/table-enabled-bundle \
+  --comm-latency-table /path/to/latency.csv
+```
+
+默认冻结公式包不支持查表，需要显式选择查表版。仅选择ns-3时不能提供表；双后端时表只影响Analytical。实际表副本、摘要和来源随结果归档，后端失败不能作为完整结果使用。已有成功结果仅在输入身份和归档完整性均匹配时复用；更换表内容、workload、二进制或相关参数需新回放目录，`--no-skip`不能覆盖不同身份的历史成功结果。
+
+### 6. 集合通信测量（`collective_measurement`）
+
+四个职责位于同一子包：`capture.py`由现有训练采集器调用；`benchmark_requests.py`生成微基准请求；`benchmark.py`执行原生nccl-tests；`latency_table.py`整理精确时延表。前两项消费/产出沿用parsed-profile语义，不另造workload编码器。捕获的placement仅证明ProcessGroup参数关系，Graph重放完整性不能由host hook推断，缺失字段明确记录。
+
+```bash
+# 无GPU：从collectives.csv或编码rows.csv生成去重请求。
+# 历史文件无placement时必须显式声明目标及证据；已有证据不会被覆盖。
+python3 -m simai_measure.collective_measurement plan \
+  --events /path/to/rows.csv --output /path/to/requests.json \
+  --ar-placement in_place --ag-placement out_of_place \
+  --placement-evidence 'AR in-place / AG out-of-place benchmark contract'
+
+# 在容器私有/tmp中构建固定v2.17.9；输出目录必须不存在。
+bash scripts/build_nccl_tests.sh /path/to/nccl-tests-v2.17.9.tar.gz /path/to/new-native-bundle
+
+# 必须事先获得资源授权；不会停止保活或未知任务。on/off不改变CPU绑定。
+python3 -m simai_measure.collective_measurement bench \
+  --requests /path/to/requests.json --bundle /path/to/new-native-bundle \
+  --devices 0,1,2,3 --allocation 'resource-allocation-reference' \
+  --numa-mode local_wide --numa-membind off --output /path/to/new-measurement
+
+# 无GPU：验证原始样本并构建表；默认K50、五启动、最大跨度5%。
+python3 -m simai_measure.collective_measurement summarize \
+  --requests /path/to/requests.json --measurement /path/to/new-measurement \
+  --output /path/to/new-latency-table
+```
+
+安装后的等价入口为`simai-collective plan|bench|summarize`。请求规划保留事件引用次数及native-small说明，关键语义不足或不同语义投影为同一Analytical键时阻塞。初版微基准支持单机AR SUM/AG，按完整逻辑张量bytes测量，不插值或近邻补点；AG严格检查每rank输入与完整输出。
+
+微基准默认K50与K1各五次独立启动，按精确倍增尺寸合并启动，原始JSON/计时配置/设备与内存策略证据均保留。K50不是裸kernel时间或Graph重放时间。构表复核原始cycle和启动内中位数，再取跨启动中位数；不稳定主项只保存拒绝报告，不发布latency.csv。结果包含`latency.csv`、`summary.json`和`manifest.json`。
+
+统一配置YAML及训练与微基准之间的profile适用性检查不在此版本引入；单次数据语义、正确性和重复运行身份检查仍执行。
+
+针对性CPU测试：
+
+```bash
+python3 -m unittest discover -s tests -p 'test_collective_*.py'
+python3 -m unittest discover -s tests -p 'test_numa_memory_policy.py'
+```
+
 
 ---
 

@@ -32,11 +32,12 @@ DTYPES = {'bfloat16': ('bf16', 2), 'bf16': ('bf16', 2), 'half': ('fp16', 2),
           'int8': ('int8', 1), 'bool': ('bool', 1)}
 COMMON = 'case run rank step pid in_fb phase invocation role'.split()
 META = 'group ranks op reduction dtype dtype_bytes input_numel output_numel logical_bytes'.split()
+SEMANTIC_EVIDENCE = 'placement placement_evidence placement_scope dtype_evidence reduction_evidence capture_source graph_coverage'.split()
 KCOLS = COMMON + 'kernel_id gpu stream start_ns end_ns duration_ns launch_ns tid correlation_id kernel_name kind evidence collective_seq'.split()
-CCOLS = COMMON + ['seq', 'marker_seq', 'range_id', 'launch_ns', *META, 'algorithms', 'protocols', 'kernel_ids', 'gpu_ns', 'kernel_sum_ns', 'shape_event_id', 'evidence']
+CCOLS = COMMON + ['seq', 'marker_seq', 'range_id', 'launch_ns', *META, *SEMANTIC_EVIDENCE, 'algorithms', 'protocols', 'kernel_ids', 'gpu_ns', 'kernel_sum_ns', 'shape_event_id', 'evidence']
 MCOLS = COMMON + 'activity_id kind gpu stream bytes start_ns end_ns duration_ns launch_ns tid correlation_id evidence'.split()
 SCOLS = COMMON + ['source', 'kind', 'start_ns', 'end_ns', 'range_id', 'pack_sha256']
-SHCOLS = COMMON + ['trace', 'shape_event_id', 'launch_ns', 'marker_seq', *META, 'input_dims', 'evidence']
+SHCOLS = COMMON + ['trace', 'shape_event_id', 'launch_ns', 'marker_seq', *META, *SEMANTIC_EVIDENCE, 'input_dims', 'evidence']
 PHASES = {'fwd', 'dgrad', 'wgrad', 'joint_bwd'}
 UNOWNED = {'unattributed_fwd','unattributed_bwd'}
 
@@ -189,7 +190,8 @@ def meta(d):
     if group == 'DATA_PARALLEL_GROUP': group='DP'
     reduction=str(d.get('reduction') or '').upper().removeprefix('REDOPTYPE.').removeprefix('REDUCEOP.')
     return dict(op=op, group=group, ranks=ranks, reduction=reduction, dtype=dtype, dtype_bytes=size,
-                input_numel=a, output_numel=b, logical_bytes=count*size if size and count is not None else None)
+                input_numel=a, output_numel=b, logical_bytes=count*size if size and count is not None else None,
+                **{key: d.get(key, '') for key in SEMANTIC_EVIDENCE})
 
 
 def union_ns(records):
@@ -232,7 +234,8 @@ def shape_capture(path, case, run, issues):
         if e['name']!='record_param_comms' or a['Collective name']=='wait': continue
         m=next((s.marker for s in local if s.marker['kind']=='collective'),{})
         v=meta(dict(op=a['Collective name'], group=a.get('Process Group Description'),ranks=a.get('Process Group Ranks',[]),
-                    dtype=a.get('dtype'),input_numel=a.get('In msg nelems'),output_numel=a.get('Out msg nelems'),reduction=m.get('reduction')))
+                    dtype=a.get('dtype'),input_numel=a.get('In msg nelems'),output_numel=a.get('Out msg nelems'),reduction=m.get('reduction'),
+                    **{key: m.get(key, '') for key in SEMANTIC_EVIDENCE}))
         if m and d['in_fb']:
             explicit=meta(m)
             for k in ('op','ranks','dtype','input_numel','output_numel'):
@@ -312,6 +315,8 @@ def timing_capture(path, case, run, issues):
                 v=re.search(tag,k['kernel_name'],re.I)
                 if v: vals.add(v[1].upper())
         if not c['reduction'] and len(red)==1 and c['op'] in ('ALLREDUCE','REDUCESCATTER'): c['reduction']=next(iter(red))
+        if c['reduction'] and not c['reduction_evidence'] and len(red)==1:
+            c['reduction_evidence']='associated_nccl_kernel_name'
         c['algorithms']=sorted(alg); c['protocols']=sorted(proto)
     return kernels, ordered, list(span_rows(scopes, 'nsys', case, run)), memory
 
@@ -346,6 +351,14 @@ def reconcile(calls, shapes, issues):
                     c[field]=b
                 elif b not in ('',None,[],0) and a!=b:
                     issues.add('logical argument mismatch', loc+[field,a,b])
+            # Provenance and Graph coverage are capture-specific, not cross-run
+            # identity keys. Placement, when observed on both runs, must agree.
+            a,b=c.get('placement',''),s.get('placement','')
+            if a in ('',None,'unknown') and b not in ('',None,'unknown'):
+                for field in ('placement','placement_evidence','placement_scope'):
+                    c[field]=s.get(field,'')
+            elif b not in ('',None,'unknown') and a!=b:
+                issues.add('logical argument mismatch',loc+['placement',a,b])
             c['shape_event_id']=s['shape_event_id']
             if not c['invocation'] or c['phase'] not in PHASES:
                 issues.add('collective attribution missing',loc)
@@ -354,6 +367,7 @@ def reconcile(calls, shapes, issues):
             if c['op'] in ('ALLREDUCE','REDUCESCATTER') and c['reduction'] in ('','UNKNOWN'):
                 issues.add('missing reduction', loc)
             signature.append([c[k] for k in ('phase','invocation',*META)])
+            signature[-1].append(c.get('placement',''))
         if signature != reference.setdefault(step, signature):
             issues.add('rank collective sequence differs', [rank,step])
     return real

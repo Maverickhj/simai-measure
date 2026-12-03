@@ -12,6 +12,8 @@ if (( $# < 6 )); then
 usage:
   bash run_train.sh OUT_DIR CASE LABEL GA NUMA_MODE CAPTURE_MODE [CUDA_DEVICES=0,1,2,3] [SLOT=0] [-- extra_recipe_args...]
 
+SIMAI_NUMA_MEMBIND=on|off (default on); off inherits memory policy without changing CPU affinity.
+
 Example:
   bash scripts/run_train.sh /opt/train_sim/runs/my-exp/results/gsm8k-1024/cg_ga1 \
     gsm8k-1024 cg_ga1 1 local_wide light_ts 0,1,2,3 0 -- \
@@ -49,6 +51,11 @@ fi
 PRE_BARRIER=${PRE_BARRIER:-1}
 GDN_GRAPH_SAFE=${GDN_GRAPH_SAFE:-1}
 CORES_PER_RANK=${CORES_PER_RANK:-auto}
+SIMAI_NUMA_MEMBIND=${SIMAI_NUMA_MEMBIND:-on}
+case "$SIMAI_NUMA_MEMBIND" in
+  on|off) ;;
+  *) echo "invalid SIMAI_NUMA_MEMBIND=$SIMAI_NUMA_MEMBIND (expected on or off)" >&2; exit 2 ;;
+esac
 NSYS_CTXSW=${NSYS_CTXSW:-none}
 TOTAL_STEPS=${TOTAL_STEPS:-11}
 MEASURE_START=${MEASURE_START:-6}
@@ -121,6 +128,7 @@ export SIMAI_ISOLATION_DIR="$ISOLATION_DIR"
 export SIMAI_MEASURE_OUT="$TMP_DIR"
 export SIMAI_CAPTURE="$CAPTURE_MODE"
 export SIMAI_NUMA_MODE="$NUMA_MODE"
+export SIMAI_NUMA_MEMBIND
 export SIMAI_CORES_PER_RANK="$CORES_PER_RANK"
 export SIMAI_PRE_FB_BARRIER="$PRE_BARRIER"
 export SIMAI_SKIP_ISOLATION=${SIMAI_SKIP_ISOLATION:-1}
@@ -214,7 +222,7 @@ cmd=("${prefix[@]}" "${launch[@]}" "${opts[@]}" "${EXTRA_ARGS[@]}")
 
 {
   printf 'cd %q\n' "$PWD"
-  for key in SIMAI_PYTHON_BIN PYTHONPATH CUDA_VISIBLE_DEVICES OMP_NUM_THREADS XDG_CACHE_HOME TRITON_CACHE_DIR TORCHINDUCTOR_CACHE_DIR CUDA_CACHE_PATH SIMAI_MEASURE_PACK SIMAI_MEASURE_OUT SIMAI_CAPTURE SIMAI_NUMA_MODE SIMAI_CORES_PER_RANK SIMAI_PRE_FB_BARRIER SIMAI_SKIP_ISOLATION SIMAI_GDN_GRAPH_SAFE SIMAI_GA SIMAI_TOTAL_STEPS SIMAI_MEASURE_START SIMAI_MEASURE_END SIMAI_EXPECT_RECOMPUTE SIMAI_EXPECT_VIS_RECOMPUTE NVTE_NVTX_ENABLED HF_HUB_OFFLINE HF_DATASETS_OFFLINE PYTHONDONTWRITEBYTECODE; do
+  for key in SIMAI_PYTHON_BIN PYTHONPATH CUDA_VISIBLE_DEVICES OMP_NUM_THREADS XDG_CACHE_HOME TRITON_CACHE_DIR TORCHINDUCTOR_CACHE_DIR CUDA_CACHE_PATH SIMAI_MEASURE_PACK SIMAI_MEASURE_OUT SIMAI_CAPTURE SIMAI_NUMA_MODE SIMAI_NUMA_MEMBIND SIMAI_CORES_PER_RANK SIMAI_PRE_FB_BARRIER SIMAI_SKIP_ISOLATION SIMAI_GDN_GRAPH_SAFE SIMAI_GA SIMAI_TOTAL_STEPS SIMAI_MEASURE_START SIMAI_MEASURE_END SIMAI_EXPECT_RECOMPUTE SIMAI_EXPECT_VIS_RECOMPUTE NVTE_NVTX_ENABLED HF_HUB_OFFLINE HF_DATASETS_OFFLINE PYTHONDONTWRITEBYTECODE; do
     printf 'export %s=%q\n' "$key" "${!key}"
   done
   for optk in CUDA_DEVICE_MAX_CONNECTIONS NCCL_GRAPH_REGISTER TORCH_NCCL_AVOID_RECORD_STREAMS PYTORCH_CUDA_ALLOC_CONF; do
@@ -231,14 +239,14 @@ git diff HEAD -- scripts/training/recipe_runner.py src > "$TMP_DIR/bridge.patch"
 git -C 3rdparty/Megatron-LM rev-parse HEAD > "$TMP_DIR/core-head.txt"
 git -C 3rdparty/Megatron-LM diff HEAD > "$TMP_DIR/core.patch"
 git -C "$REPO_ROOT" rev-parse HEAD > "$TMP_DIR/simai-measure-head.txt" 2>/dev/null || true
-sha256sum "$WRAPPER" "$REPO_ROOT/simai_measure/frozen_step.py" "$SCRIPT_DIR/run_train.sh" "$SIMAI_MEASURE_PACK" > "$TMP_DIR/inputs-and-harness.sha256"
+sha256sum "$WRAPPER" "$REPO_ROOT/simai_measure/frozen_step.py" "$REPO_ROOT/simai_measure/train_capture.py" "$REPO_ROOT/simai_measure/collective_measurement/capture.py" "$SCRIPT_DIR/run_train.sh" "$SIMAI_MEASURE_PACK" > "$TMP_DIR/inputs-and-harness.sha256"
 
 if [[ "$DMON_ENABLE" == "1" ]]; then
   nvidia-smi dmon -i "$CUDA_DEVICES" -s pucmt -d 1 -o T > "$TMP_DIR/dmon.log" 2>&1 &
   DMON_PID=$!
 fi
 
-echo "[$(date -u +%H:%M:%SZ)] START slot=$SLOT case=$CASE label=$LABEL ga=$GA gpus=$CUDA_DEVICES numa=$NUMA_MODE cap=$CAPTURE_MODE py=$PY steps=$TOTAL_STEPS(${MEASURE_START}-${MEASURE_END}) gdn_safe=$GDN_GRAPH_SAFE extra=(${EXTRA_ARGS[*]:-})"
+echo "[$(date -u +%H:%M:%SZ)] START slot=$SLOT case=$CASE label=$LABEL ga=$GA gpus=$CUDA_DEVICES numa=$NUMA_MODE membind=$SIMAI_NUMA_MEMBIND cap=$CAPTURE_MODE py=$PY steps=$TOTAL_STEPS(${MEASURE_START}-${MEASURE_END}) gdn_safe=$GDN_GRAPH_SAFE extra=(${EXTRA_ARGS[*]:-})"
 set +e
 "${cmd[@]}" > "$TMP_DIR/train.log" 2>&1
 rc=$?

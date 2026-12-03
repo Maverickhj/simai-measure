@@ -15,6 +15,7 @@ simai-numa-exec = "simai_measure.numa_rank_exec:main"
 simai-parse-nsys-sym = "simai_measure.parse_nsys_sym:main"
 simai-profile-wlgen = "simai_measure.profile_workload_gen.cli:main"
 simai-check-ns3 = "simai_measure.profile_workload_gen.check_ns3_flows:main"
+simai-collective = "simai_measure.collective_measurement.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["simai_measure*"]

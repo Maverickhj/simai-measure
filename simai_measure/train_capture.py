@@ -7,17 +7,8 @@ import threading
 from unittest.mock import patch
 
 import torch
-import torch.distributed as dist
 
-from .model_checks import check
-
-
-def tensor_list(x):
-    if isinstance(x, torch.Tensor):
-        yield x
-    elif isinstance(x, (tuple, list)):
-        for item in x:
-            yield from tensor_list(item)
+from .collective_measurement.capture import tensor_list
 
 
 class Trace:
@@ -159,57 +150,6 @@ class Trace:
             s.callback(node.register_prehook(before).remove)
             s.callback(node.register_hook(after).remove)
 
-    def add_collectives(self, s):
-        # Capture below all Core/TE aliases of the Python distributed APIs but
-        # above C++ process group dispatch. One launch scope per group operation.
-        names = {
-            "allreduce": "ALLREDUCE",
-            "_allgather_base": "ALLGATHER",
-            "allgather": "ALLGATHER",
-            "_reduce_scatter_base": "REDUCESCATTER",
-            "reduce_scatter": "REDUCESCATTER",
-            "broadcast": "BROADCAST",
-            "reduce": "REDUCE",
-        }
-        for method, op in names.items():
-            original = getattr(dist.ProcessGroup, method)
-
-            @wraps(original)
-            def invoke(group, *args, _op=op, _fn=original, **kwargs):
-                values = list(args) + list(kwargs.values())
-                tensors = [list(tensor_list(x)) for x in values]
-                arrays = [ts for ts in tensors if ts]
-                if _op in ("ALLGATHER", "REDUCESCATTER"):
-                    output, inp = arrays[:2]
-                else:
-                    inp = output = arrays[0]
-                check(all(t.dtype == inp[0].dtype for t in inp + output), "mixed collective dtypes")
-                opt = next((v for v in values if hasattr(v, "reduceOp")), None)
-                reduction = getattr(opt, "reduceOp", kwargs.get("op", dist.ReduceOp.SUM))
-                reduction = str(getattr(reduction, "op", reduction)).split(".")[-1].upper()
-                ranks = dist.get_process_group_ranks(group)
-                group_name = next(
-                    (name.upper() for name in ("tp", "dp", "pp", "cp", "dp_cp") if getattr(self.pg, name, None) is group),
-                    "WORLD" if group is dist.group.WORLD else f"PG:{group.group_name}",
-                )
-                self.seq += 1
-                module = getattr(self.local, "module", None) or {}
-                with self.marker(
-                    "collective",
-                    seq=self.seq,
-                    invocation=module.get("invocation", "outside_module"),
-                    phase=module.get("phase", self.phase),
-                    group=group_name,
-                    ranks=ranks,
-                    op=_op,
-                    reduction=reduction if _op in ("ALLREDUCE", "REDUCESCATTER", "REDUCE") else "NONE",
-                    dtype=str(inp[0].dtype).removeprefix("torch."),
-                    input_numel=sum(t.numel() for t in inp),
-                    output_numel=sum(t.numel() for t in output),
-                ):
-                    return _fn(group, *args, **kwargs)
-
-            s.enter_context(patch.object(dist.ProcessGroup, method, invoke))
 
     def external(self, path, role):
         return self.module_scope(dict(invocation=path + "@1", role=role, phase="other"))

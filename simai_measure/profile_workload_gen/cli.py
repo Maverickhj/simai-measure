@@ -48,9 +48,10 @@ def main(argv: list[str] | None = None) -> None:
     p_rep.add_argument("--analytical-bundle", type=Path, default=None, help=f"Analytical bundle dir (default: {default_analytical_bundle()})")
     p_rep.add_argument("--topology", type=Path, default=None, help=f"Topology file (default: {default_topology()})")
     p_rep.add_argument("--nv-gibps", type=float, default=DEFAULT_ANALYTICAL_NV_GIBPS, help="Analytical NVLink bandwidth GiB/s")
+    p_rep.add_argument("--comm-latency-table", type=Path, help="Measured latency CSV for Analytical only; staged and archived with the replay")
     p_rep.add_argument("--threads", type=int, default=1, help="ns-3 MTP threads (default: 1 for single-node T1)")
     p_rep.add_argument("--workers", type=int, default=4, help="Parallel worker count across replay jobs")
-    p_rep.add_argument("--no-skip", action="store_true", help="Re-run even if <backend>-exit.json already succeeded")
+    p_rep.add_argument("--no-skip", action="store_true", help="Rerun instead of reusing; successful results with changed or legacy inputs require a new --replay-dir")
 
     # 5. check (delegates to check_ns3_flows)
     sub.add_parser("check", help="Verify SimAI Analytical & ns-3 replay integrity (forwards args to check_ns3_flows)")
@@ -84,12 +85,17 @@ def main(argv: list[str] | None = None) -> None:
         print(json.dumps({"created": created}, indent=2))
     elif args.cmd == "replay":
         backends = [x.strip() for x in args.backends.split(",") if x.strip()]
+        if not backends or any(b not in ("analytical", "ns3") for b in backends):
+            ap.error("--backends must select analytical and/or ns3")
+        if args.comm_latency_table is not None and "analytical" not in backends:
+            ap.error("--comm-latency-table requires the analytical backend")
         jobs = [(b, d) for b in backends for d in args.replay_dir]
         kwargs = dict(
             ns3_bundle=args.ns3_bundle,
             analytical_bundle=args.analytical_bundle,
             topology=args.topology,
             nv_gibps=args.nv_gibps,
+            comm_latency_table=args.comm_latency_table,
             threads=args.threads,
             expected_topo_sha256=T1_SHA256 if args.topology is None else None,
             skip_if_complete=not args.no_skip,

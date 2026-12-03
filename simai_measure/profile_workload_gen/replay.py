@@ -236,6 +236,59 @@ def _verify_completed_csv(csv_file: Path, rows: list[list[str]], is_ns3: bool) -
             raise ValueError(f"{csv_file}: unexpected footer: {tail}")
 
 
+def _verify_completed_outputs(out: Path, rows: list[list[str]], is_ns3: bool) -> None:
+    result = out / ("ncclFlowModel_EndToEnd.csv" if is_ns3 else "results/case-EndToEnd.csv")
+    _verify_completed_csv(result, rows, is_ns3)
+    if is_ns3 and any(row[j] != "NONE" for row in rows for j in (3, 6, 9)):
+        flows = out / "ncclFlowModel_detailed_flows.csv"
+        if not flows.is_file() or flows.stat().st_size == 0:
+            raise ValueError(f"{flows}: missing collective details")
+
+
+def _completed_replay(
+    exit_file: Path, destination: Path, identity: dict, rows: list[list[str]],
+    is_ns3: bool, skip_if_complete: bool,
+) -> dict | None:
+    """Reuse only intact evidence; never replace a different successful identity."""
+    previous = json.loads(exit_file.read_text(encoding="utf-8")) if exit_file.exists() else {}
+    archive = Path(previous.get("archived_at", destination))
+    metadata_file = archive / "metadata.json"
+    metadata = json.loads(metadata_file.read_text(encoding="utf-8")) if metadata_file.exists() else {}
+    successful = []
+    if previous.get("returncode") == 0:
+        successful.append(previous)
+    if metadata.get("status") == "complete":
+        successful.append(metadata)
+    for record in successful:
+        if record.get("identity") != identity:
+            raise FileExistsError(
+                f"{destination}: successful replay has a different or missing input identity; "
+                "use a new replay directory (even with --no-skip)"
+            )
+    if (
+        not skip_if_complete or previous.get("returncode") != 0
+        or previous.get("backend_returncode") != 0 or metadata.get("status") != "complete"
+        or metadata.get("returncode") != 0 or metadata.get("backend_returncode") != 0
+    ):
+        return None
+    hashes = metadata.get("files_sha256", {})
+    required = {"workload.txt", "command.txt", "sim.log"}
+    required.add("ncclFlowModel_EndToEnd.csv" if is_ns3 else "results/case-EndToEnd.csv")
+    if identity.get("comm_latency_table_sha256") is not None:
+        required.add("comm-latency.csv")
+        if hashes.get("comm-latency.csv") != identity["comm_latency_table_sha256"]:
+            return None
+    if not required.issubset(hashes) or hashes.get("workload.txt") != identity["workload_sha256"]:
+        return None
+    try:
+        if any(sha(archive / rel) != digest for rel, digest in hashes.items()):
+            return None
+        _verify_completed_outputs(archive, rows, is_ns3)
+    except (OSError, ValueError, StopIteration, IndexError):
+        return None
+    return previous
+
+
 def _archive_dir(stage_out: Path, dst_main: Path, dst_fallback: Path | None = None) -> tuple[str, bool]:
     try:
         shutil.copytree(stage_out, dst_main, symlinks=True)
@@ -275,6 +328,7 @@ def run_backend(
     conf_template: Path | None = None,
     astra_dir: Path | None = None,
     nv_gibps: float = DEFAULT_ANALYTICAL_NV_GIBPS,
+    comm_latency_table: Path | None = None,
     threads: int = 1,
     trace_schedule: bool = True,
     send_lat_ns: int | None = None,
@@ -282,18 +336,21 @@ def run_backend(
     cpfs_fallback_dir: Path | None = None,
     skip_if_complete: bool = True,
 ) -> dict:
-    """Run one Analytical or ns-3 replay in local /tmp overlay and archive into replay_dir/<backend>."""
+    """Stage inputs, run a backend, and archive evidence in replay_dir/<backend>.
+
+    Successful differing (or legacy unidentified) runs require a new replay
+    directory, including with skip_if_complete=False. Identical runs are reused
+    only after checking their archived inputs, logs and complete results.
+    """
     if backend not in ("analytical", "ns3"):
         raise ValueError(f"backend must be 'analytical' or 'ns3', got {backend!r}")
     is_ns3 = backend == "ns3"
+    if is_ns3 and comm_latency_table is not None:
+        raise ValueError("--comm-latency-table requires the analytical backend")
+    replay_dir = replay_dir.resolve(strict=True)
     exit_file = replay_dir / f"{backend}-exit.json"
-    if skip_if_complete and exit_file.exists():
-        ex = json.loads(exit_file.read_text(encoding="utf-8"))
-        if ex.get("returncode") == 0:
-            return ex
-
+    dst_main = replay_dir / backend
     workload = (replay_dir / "workload.txt").resolve(strict=True)
-    rows = load_rows(workload)
     start_t = time.monotonic()
 
     stage = Path(tempfile.mkdtemp(prefix=f"simai-{backend}-"))
@@ -301,7 +358,7 @@ def run_backend(
     out = stage / "out"
     out.mkdir(parents=True, exist_ok=True)
     try:
-        # Copy relocatable bundle into local /tmp to avoid NAS dynamic library reads
+        # Snapshot what is executed, not mutable source paths, before hashing.
         bundle = (ns3_bundle or default_ns3_bundle()) if is_ns3 else (analytical_bundle or default_analytical_bundle())
         bundle = bundle.resolve(strict=True)
         shutil.copytree(bundle / "bin", local_rt / "bin")
@@ -314,37 +371,61 @@ def run_backend(
         if not exe.is_file():
             raise FileNotFoundError(f"Missing backend binary: {orig_exe}")
 
-        local_wl = stage / "workload.txt"
+        local_wl = out / "workload.txt"
         shutil.copyfile(workload, local_wl)
-
+        rows = load_rows(local_wl)
+        mode = "ns3" if is_ns3 else ("measured-table" if comm_latency_table is not None else "formula")
         env = {k: v for k, v in os.environ.items() if not k.startswith(("AS_", "SIMAI_", "NCCL_"))}
         env["CUDA_VISIBLE_DEVICES"] = ""
         env["AS_LOG_NAME"] = str(out / "simccl.log")
 
         meta: dict = dict(
             backend=backend,
+            mode=mode,
             bundle=str(bundle),
             executable=str(orig_exe),
-            executable_sha256=sha(orig_exe),
+            executable_sha256=sha(exe),
             workload=str(workload),
-            workload_sha256=sha(workload),
+            workload_archive="workload.txt",
+            workload_sha256=sha(local_wl),
             commands=[],
+        )
+        identity = dict(
+            schema_version=1,
+            backend=backend,
+            mode=mode,
+            executable_sha256=meta["executable_sha256"],
+            runtime_libraries_sha256={
+                str(p.relative_to(local_rt / "lib")): sha(p)
+                for p in sorted((local_rt / "lib").rglob("*")) if p.is_file()
+            },
+            workload_sha256=meta["workload_sha256"],
+            comm_latency_table_sha256=None,
         )
 
         if is_ns3:
             topo_src = (topology or default_topology()).resolve(strict=True)
-            topo_sha = sha(topo_src)
-            if expected_topo_sha256 and topo_sha != expected_topo_sha256:
-                raise ValueError(f"topology SHA256 mismatch: {topo_sha} != {expected_topo_sha256}")
             local_topo = out / "T1.topo"
             shutil.copyfile(topo_src, local_topo)
+            topo_sha = sha(local_topo)
+            if expected_topo_sha256 and topo_sha != expected_topo_sha256:
+                raise ValueError(f"topology SHA256 mismatch: {topo_sha} != {expected_topo_sha256}")
             conf_tpl = (conf_template or default_simai_conf()).resolve(strict=True)
-            conf, refs = _save_ns3_config(out, conf_tpl)
+            local_template = out / "SimAI.template.conf"
+            shutil.copyfile(conf_tpl, local_template)
+            conf, refs = _save_ns3_config(out, local_template)
             meta.update(
                 topology=str(topo_src),
                 topology_sha256=topo_sha,
+                config_template=str(conf_tpl),
                 config_inputs=refs,
                 ns3_threads=threads,
+            )
+            identity.update(
+                topology_sha256=topo_sha,
+                config_template_sha256=sha(local_template),
+                config_inputs_sha256={key: ref["sha256"] for key, ref in refs.items()},
+                parameters=dict(threads=threads, trace_schedule=trace_schedule, send_lat_ns=send_lat_ns),
             )
             env["SIMAI_DUMP_DETAILED_FLOWS"] = "1"
             if send_lat_ns is not None:
@@ -352,84 +433,115 @@ def run_backend(
             if trace_schedule:
                 env["AS_TRACE_FLOW_SCHEDULE"] = "1"
             sim_cmd = [str(exe), "-t", str(threads), "-w", str(local_wl), "-n", str(local_topo), "-c", str(conf)]
-            result_csv = out / "ncclFlowModel_EndToEnd.csv"
         else:
             astra = (astra_dir or default_astra_dir()).resolve(strict=True)
             (out / "results").mkdir()
-            (out / "astra-sim-alibabacloud").symlink_to(astra, target_is_directory=True)
-            meta.update(
-                nv_gibps=nv_gibps,
-                ratios_sha256={p.name: sha(p) for p in (astra / "inputs/ratio").glob("*.csv")},
+            # Preserve formula inputs without an archive symlink to mutable sources.
+            local_ratios = out / "astra-sim-alibabacloud" / "inputs" / "ratio"
+            shutil.copytree(astra / "inputs" / "ratio", local_ratios)
+            ratios = {p.name: sha(p) for p in sorted(local_ratios.glob("*.csv"))}
+            meta.update(nv_gibps=nv_gibps, ratios_sha256=ratios, astra_dir=str(astra))
+            identity.update(
+                ratios_sha256=ratios,
+                parameters=dict(nv_gibps=nv_gibps, gpus=4, gpus_per_server=4, nic=50, nics_per_server=1),
             )
             sim_cmd = [
-                str(exe),
-                "-w",
-                str(local_wl),
-                "-g",
-                "4",
-                "-g_p_s",
-                "4",
-                "-nv",
-                str(nv_gibps),
-                "-nic",
-                "50",
-                "-n_p_s",
-                "1",
-                "-r",
-                "case-",
+                str(exe), "-w", str(local_wl), "-g", "4", "-g_p_s", "4",
+                "-nv", str(nv_gibps), "-nic", "50", "-n_p_s", "1", "-r", "case-",
             ]
-            result_csv = out / "results" / "case-EndToEnd.csv"
+            if comm_latency_table is not None:
+                table_src = comm_latency_table.resolve(strict=True)
+                local_table = out / "comm-latency.csv"
+                shutil.copyfile(table_src, local_table)
+                table_sha = sha(local_table)
+                table_meta = dict(
+                    source=str(table_src), local_path=str(local_table),
+                    archived_path=local_table.name, sha256=table_sha,
+                )
+                manifest_src = table_src.with_name("manifest.json")
+                if manifest_src.is_file():
+                    manifest_copy = out / "comm-latency-manifest.json"
+                    shutil.copyfile(manifest_src, manifest_copy)
+                    table_meta["manifest"] = dict(
+                        source=str(manifest_src), archived_path=manifest_copy.name, sha256=sha(manifest_copy),
+                    )
+                meta["comm_latency_table"] = table_meta
+                identity["comm_latency_table_sha256"] = table_sha
+                sim_cmd.extend(["--comm-latency-table", str(local_table)])
 
         meta["commands"].append(sim_cmd)
         meta["environment"] = {
             k: v
             for k, v in env.items()
-            if k.startswith(("AS_", "LD_", "SIMAI_")) or k in ("PATH", "LC_ALL", "LANG", "OMP_NUM_THREADS")
+            if k.startswith(("AS_", "LD_", "SIMAI_"))
+            or k in ("PATH", "LC_ALL", "LANG", "OMP_NUM_THREADS", "CUDA_VISIBLE_DEVICES")
         }
-        (replay_dir / f"{backend}-command.txt").write_text(shlex.join(sim_cmd) + "\n", encoding="utf-8")
+        identity["environment"] = {k: v for k, v in meta["environment"].items() if k != "AS_LOG_NAME"}
+        meta["identity"] = identity
+        previous = _completed_replay(exit_file, dst_main, identity, rows, is_ns3, skip_if_complete)
+        if previous is not None:
+            return previous
 
+        command = shlex.join(sim_cmd) + "\n"
+        (out / "command.txt").write_text(command, encoding="utf-8")
+        (replay_dir / f"{backend}-command.txt").write_text(command, encoding="utf-8")
         with (out / "sim.log").open("w", encoding="utf-8") as logf:
             proc = subprocess.run(sim_cmd, cwd=out, env=env, stdout=logf, stderr=subprocess.STDOUT)
 
-        if proc.returncode == 0:
-            _verify_completed_csv(result_csv, rows, is_ns3)
-            if is_ns3 and any(row[j] != "NONE" for row in rows for j in (3, 6, 9)):
-                flows = out / "ncclFlowModel_detailed_flows.csv"
-                if not flows.is_file() or flows.stat().st_size == 0:
-                    raise ValueError(f"{flows}: missing collective details")
-            meta["status"] = "complete"
-        else:
-            meta["status"] = "failed"
-            meta["returncode"] = proc.returncode
-
+        returncode = proc.returncode
+        if returncode == 0:
+            try:
+                _verify_completed_outputs(out, rows, is_ns3)
+            except (OSError, ValueError, StopIteration, IndexError) as error:
+                returncode = 1
+                meta["validation_error"] = f"{type(error).__name__}: {error}"
+        meta.update(
+            status="complete" if returncode == 0 else "failed",
+            returncode=returncode,
+            backend_returncode=proc.returncode,
+        )
         meta["files_sha256"] = {str(p.relative_to(out)): sha(p) for p in out.rglob("*") if p.is_file()}
         dump_json(out / "metadata.json", meta)
 
-        dst_main = replay_dir / backend
         if dst_main.exists():
             shutil.rmtree(dst_main)
         archived_at, nas_ok = _archive_dir(out, dst_main, cpfs_fallback_dir)
         elapsed = round(time.monotonic() - start_t, 2)
         exit_rec = dict(
-            returncode=proc.returncode,
+            returncode=returncode,
+            backend_returncode=proc.returncode,
             elapsed_s=elapsed,
             archived_at=archived_at,
             nas_ok=nas_ok,
+            identity=identity,
         )
         dump_json(exit_file, exit_rec)
-        if proc.returncode != 0:
-            raise RuntimeError(f"{replay_dir}/{backend} failed rc={proc.returncode}")
+        if returncode != 0:
+            detail = meta.get("validation_error", f"backend rc={proc.returncode}")
+            raise RuntimeError(f"{replay_dir}/{backend} failed: {detail}; evidence: {archived_at}")
         return exit_rec
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
 
-def replay_batch(jobs: list[tuple[str, Path]], workers: int = 8, **kwargs) -> dict[str, dict]:
-    """Execute a list of (backend, replay_dir) jobs concurrently."""
+def replay_batch(
+    jobs: list[tuple[str, Path]], workers: int = 8, *,
+    comm_latency_table: Path | None = None, **kwargs,
+) -> dict[str, dict]:
+    """Run jobs concurrently; only Analytical jobs consume a supplied table."""
+    if comm_latency_table is not None and not any(b == "analytical" for b, _ in jobs):
+        raise ValueError("--comm-latency-table requires the analytical backend")
     out: dict[str, dict] = {}
     errors: list[str] = []
     with cf.ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = {pool.submit(run_backend, b, d, **kwargs): (b, d) for b, d in jobs}
+        futs = {
+            pool.submit(
+                run_backend, b, d,
+                comm_latency_table=comm_latency_table if b == "analytical" else None,
+                **kwargs,
+            ): (b, d)
+            for b, d in jobs
+        }
         for fut in cf.as_completed(futs):
             b, d = futs[fut]
             key = f"{d}:{b}"

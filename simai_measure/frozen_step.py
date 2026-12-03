@@ -31,7 +31,9 @@ from .compat_gdn_zero_d2h import install_gdn_graph_safe
 from .isolation import run_isolation
 from .model_checks import check, layer_roles, observe_input, require_rank_agreement, save
 from .packs import fresh_batch, load_pack
-from .train_capture import Trace, tensor_list
+from .collective_measurement.capture import capture_coverage, install_collective_capture, tensor_list
+from .numa_rank_exec import memory_policy_record
+from .train_capture import Trace
 
 _LIBC = ctypes.CDLL("libc.so.6")
 _SYS_GETTID = 186  # Linux x86_64
@@ -206,6 +208,7 @@ class FrozenRun:
         self.thread_snaps = {}
         self.calls = 0
         self.receipt_written = False
+        self.numa_memory_policy = memory_policy_record()
 
         cg_impl = getattr(self.config, "cuda_graph_impl", "none")
         self.is_full_iter_cg = cg_impl == "full_iteration"
@@ -244,6 +247,7 @@ class FrozenRun:
             cuda_graph_modules=[str(x) for x in (getattr(self.config, "cuda_graph_modules", None) or [])],
             cuda_graph_warmup_steps=getattr(self.config, "cuda_graph_warmup_steps", None),
             vision_cuda_graph_impl=str(getattr(cfg.model, "vision_cuda_graph_impl", "none")),
+            collective_capture=capture_coverage(self.is_any_cg, self.mode),
             gdn_kernel_backend=str(getattr(self.config, "gdn_kernel_backend", "fla")),
             gdn_gated_output_norm_fusion=bool(getattr(self.config, "gdn_gated_output_norm_fusion", False)),
             gdn_graph_safe=self.gdn_graph_safe,
@@ -375,7 +379,7 @@ class FrozenRun:
                         s.enter_context(torch.autograd.profiler.emit_nvtx())
                 s.enter_context(trace.enclosing("step"))
                 trace.add_model(s, self.model, self.roles)
-                trace.add_collectives(s)
+                install_collective_capture(s, trace)
                 for owner, attr, role in ((self.config, "finalize_model_grads_func", "finalize"), (self.opt, "step", "optimizer")):
                     original = getattr(owner, attr)
 
@@ -558,6 +562,9 @@ class FrozenRun:
                 "mode": self.mode,
                 "numa_mode": os.environ.get("SIMAI_NUMA_MODE", "unset"),
                 "applied_binding": os.environ.get("SIMAI_APPLIED_BINDING", ""),
+                "numa_memory_policy_initial": self.numa_memory_policy,
+                "numa_memory_policy": memory_policy_record(),
+                "collective_capture": capture_coverage(self.is_any_cg, self.mode),
                 "split_bwd_info": self.split_bwd_info,
                 "pre_fb_barrier": self.pre_fb_barrier,
                 "gdn_graph_safe": self.gdn_graph_safe_summary,

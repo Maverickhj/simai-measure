@@ -9,19 +9,25 @@ Inspects before Python/CUDA initialization:
 Modes controlled via SIMAI_NUMA_MODE (default: local_wide):
   - local_wide : local NUMA + all local primary physical cores (no SMT siblings) [recommended default]
   - local      : local NUMA + disjoint physical-core slice per rank on that NUMA node
-  - unbound    : no CPU/NUMA binding (control A)
+  - unbound    : inherit CPU affinity and memory policy, even when membind=on (control A)
   - cross_r2   : r2 pinned to remote NUMA node (CPU + mem); other ranks local (causal C1)
   - split_r2   : all ranks start local; sets SIMAI_SPLIT_BWD_CPUS to remote NUMA physical cores
                  so frozen_step.py pins ONLY pt_autograd_<r> to remote NUMA (causal C2)
+
+SIMAI_NUMA_MEMBIND=on|off (default on) controls memory binding independently.
+Off inherits the parent's policy; it never resets it to MPOL_DEFAULT.
 """
 import ctypes
+import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
 
 SYS_SET_MEMPOLICY = 238  # Linux x86_64
+SYS_GET_MEMPOLICY = 239  # Linux x86_64
 MPOL_BIND = 2
 
 
@@ -143,18 +149,118 @@ def query_gpu_numa_nodes(local_world_size: int) -> list[tuple[str, int]]:
     return result
 
 
+def parse_membind(value: str) -> str:
+    if value not in ("on", "off"):
+        raise ValueError(f"unsupported SIMAI_NUMA_MEMBIND={value!r}; expected on or off")
+    return value
+
+
+def plan_memory_policy(plan: dict, membind: str = "on") -> dict:
+    """Resolve the independent memory request without changing the CPU plan."""
+    requested = parse_membind(membind)
+    if plan["mode"] == "unbound":
+        return dict(requested=requested, policy="inherit", nodes=[],
+                    reason="unbound_mode_preserves_parent_policy")
+    if requested == "off":
+        return dict(requested=requested, policy="inherit", nodes=[],
+                    reason="membind_off_preserves_parent_policy")
+    node = plan.get("mem_node")
+    if not isinstance(node, int) or node < 0:
+        raise ValueError("membind=on requires an explicit nonnegative mem_node")
+    return dict(requested=requested, policy="bind", nodes=[node],
+                reason="explicit_plan_mem_node")
+
+
 def apply_mempolicy_bind(node: int) -> None:
+    """Apply MPOL_BIND or raise; never silently inherit after a failed request."""
+    if not isinstance(node, int) or node < 0:
+        raise ValueError("memory node must be a nonnegative integer")
+    if platform.machine() not in ("x86_64", "amd64"):
+        raise RuntimeError("memory-policy syscalls currently require Linux x86_64")
     libc = ctypes.CDLL("libc.so.6", use_errno=True)
-    nodemask = ctypes.c_ulong(1 << node)
+    bits = ctypes.sizeof(ctypes.c_ulong) * 8
+    nodemask = (ctypes.c_ulong * (node // bits + 1))()
+    nodemask[node // bits] = 1 << (node % bits)
     rc = libc.syscall(
         ctypes.c_long(SYS_SET_MEMPOLICY),
         ctypes.c_int(MPOL_BIND),
-        ctypes.byref(nodemask),
-        ctypes.c_ulong(64),
+        nodemask,
+        ctypes.c_ulong(len(nodemask) * bits),
     )
     if rc != 0:
         err = ctypes.get_errno()
         raise OSError(err, f"set_mempolicy(MPOL_BIND, node={node}) failed: {os.strerror(err)}")
+
+
+def read_memory_policy() -> dict:
+    """Query this thread's default allocation policy, not its allowed-node mask."""
+    evidence = dict(source="get_mempolicy(flags=0)", scope="calling_thread")
+    if platform.machine() not in ("x86_64", "amd64"):
+        return dict(evidence, policy="unknown", nodes=None, reason="unsupported syscall architecture")
+    try:
+        possible = parse_cpu_range(Path("/sys/devices/system/node/possible").read_text().strip())
+    except OSError as exc:
+        return dict(evidence, policy="unknown", nodes=None, reason=str(exc))
+    bits = ctypes.sizeof(ctypes.c_ulong) * 8
+    nodemask = (ctypes.c_ulong * (max(possible, default=0) // bits + 1))()
+    mode = ctypes.c_int()
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    rc = libc.syscall(
+        ctypes.c_long(SYS_GET_MEMPOLICY), ctypes.byref(mode), nodemask,
+        ctypes.c_ulong(len(nodemask) * bits), ctypes.c_void_p(), ctypes.c_ulong(0),
+    )
+    if rc != 0:
+        err = ctypes.get_errno()
+        return dict(evidence, policy="unknown", nodes=None, errno=err,
+                    reason=f"get_mempolicy failed: {os.strerror(err)}")
+    # Policy mode flags are distinct from the base MPOL_* enumeration.
+    base = mode.value & ~(1 << 14 | 1 << 15)
+    names = {0: "default", 1: "preferred", 2: "bind", 3: "interleave",
+             4: "local", 5: "preferred_many", 6: "weighted_interleave"}
+    return dict(evidence, policy=names.get(base, "unknown"), mode=mode.value,
+                nodes=[i for i in range(len(nodemask) * bits) if nodemask[i // bits] & (1 << (i % bits))])
+
+
+def memory_policy_record() -> dict:
+    """Combine launcher evidence with a live query in the actual consumer."""
+    raw = os.environ.get("SIMAI_NUMA_MEMORY_POLICY")
+    record = json.loads(raw) if raw else dict(
+        requested=parse_membind(os.environ.get("SIMAI_NUMA_MEMBIND", "on")),
+        applied=dict(policy="unknown", nodes=None, reason="rank launcher record unavailable"),
+    )
+    return dict(record, effective=read_memory_policy())
+
+
+def exec_rank(plan: dict, python_bin: str, args: list[str], membind: str = "on") -> None:
+    """Execute with the CPU plan and an independent, explicitly recorded policy."""
+    memory = plan_memory_policy(plan, membind)
+    os.environ["SIMAI_NUMA_MEMBIND"] = memory["requested"]
+    os.environ["SIMAI_APPLIED_BINDING"] = (
+        plan["binding_str"] + f":membind={memory['requested']}:memory_policy={memory['policy']}"
+    )
+    applied = {key: value for key, value in memory.items() if key != "requested"}
+    record = dict(requested=memory["requested"], applied=applied)
+    numactl = shutil.which("numactl") if plan["mode"] != "unbound" else None
+    if numactl:
+        argv = [numactl, f"--physcpubind={plan['cpu_spec']}"]
+        if memory["policy"] == "bind":
+            argv.append(f"--membind={memory['nodes'][0]}")
+        applied.update(mechanism="numactl", evidence="numactl_exec_target_reached")
+        # Only the successfully executed target can consume this evidence.
+        record["effective"] = dict(policy="unknown", nodes=None, reason="query_in_exec_target")
+        os.environ["SIMAI_NUMA_MEMORY_POLICY"] = json.dumps(record, separators=(",", ":"))
+        os.execv(numactl, [*argv, python_bin, *args])
+        return
+    if plan["mode"] != "unbound":
+        os.sched_setaffinity(0, set(plan["cpus"]))
+    if memory["policy"] == "bind":
+        apply_mempolicy_bind(memory["nodes"][0])
+        applied.update(mechanism="set_mempolicy", evidence="syscall_succeeded")
+    else:
+        applied.update(mechanism="none", evidence="no_memory_policy_change")
+    record["effective"] = read_memory_policy()
+    os.environ["SIMAI_NUMA_MEMORY_POLICY"] = json.dumps(record, separators=(",", ":"))
+    os.execv(python_bin, [python_bin, *args])
 
 
 def pick_remote_node(local_node: int, available_nodes: list[int]) -> int:
@@ -259,6 +365,7 @@ def main() -> None:
         sys.exit("usage: numa_rank_exec.py <script.py> [args...]")
     python_bin = resolve_python_bin()
     mode = os.environ.get("SIMAI_NUMA_MODE", "local_wide")
+    membind = parse_membind(os.environ.get("SIMAI_NUMA_MEMBIND", "on"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", "4"))
     cores_per_rank_env = os.environ.get("SIMAI_CORES_PER_RANK", "auto").strip()
@@ -278,24 +385,11 @@ def main() -> None:
         split_cpus_env=split_cpus_env,
     )
 
-    os.environ["SIMAI_APPLIED_BINDING"] = plan["binding_str"]
     if plan["split_bwd_cpus"]:
         os.environ["SIMAI_SPLIT_BWD_CPUS"] = plan["split_bwd_cpus"]
         os.environ.setdefault("SIMAI_SPLIT_BWD_RANK", str(split_rank))
 
-    if plan["mode"] == "unbound":
-        os.execv(python_bin, [python_bin, *args])
-
-    numactl = shutil.which("numactl")
-    if numactl:
-        os.execv(
-            numactl,
-            [numactl, f"--physcpubind={plan['cpu_spec']}", f"--membind={plan['mem_node']}", python_bin, *args],
-        )
-
-    os.sched_setaffinity(0, set(plan["cpus"]))
-    apply_mempolicy_bind(plan["mem_node"])
-    os.execv(python_bin, [python_bin, *args])
+    exec_rank(plan, python_bin, args, membind)
 
 
 if __name__ == "__main__":
