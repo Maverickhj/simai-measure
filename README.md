@@ -138,7 +138,7 @@ python3 -m simai_measure.parse_nsys_sym \
 
 ### 5. Profile-based Workload 生成、双后端回放与校验（`profile_workload_gen`）
 
-默认自动使用已持久化的优化版 ns-3 二进制（`builds/simai/simai-ns3-1028f6e-v2.30-optimized-mtp`，单机 `-t 1` 并拷至 `/tmp` 执行）、冻结 `SimAI_analytical`（`builds/simai/simai-analytical-1028f6e-frozen`）和冻结拓扑（`assets/topos/T1-l20y-4gpu-4plane.topo`）：
+默认自动使用已持久化的优化版 ns-3 二进制（`builds/simai/simai-ns3-1028f6e-v2.30-optimized-mtp`，单机 `-t 1` 并拷至 `/tmp` 执行）、支持实测时延表的 Analytical（`builds/simai/simai-analytical-239c11b-measured`）和冻结拓扑（`assets/topos/T1-l20y-4gpu-4plane.topo`）：
 
 ```bash
 # 1. 从单微批编码目录展开 GA=1(native+folded)/4/8/16 workload
@@ -158,16 +158,15 @@ python3 -m simai_measure.profile_workload_gen check \
   --control-native-dir /tmp/simai-out/gsm8k-4096/ga1_native
 ```
 
-Analytical实测表回放在支持该参数的运行包上启用：
+默认Analytical运行包支持实测表，提供表参数即可启用：
 
 ```bash
 python3 -m simai_measure.profile_workload_gen replay \
   --replay-dir /path/to/new-replay-dir --backends analytical \
-  --analytical-bundle /path/to/table-enabled-bundle \
   --comm-latency-table /path/to/latency.csv
 ```
 
-默认冻结公式包不支持查表，需要显式选择查表版。仅选择ns-3时不能提供表；双后端时表只影响Analytical。实际表副本、摘要和来源随结果归档，后端失败不能作为完整结果使用。已有成功结果仅在输入身份和归档完整性均匹配时复用；更换表内容、workload、二进制或相关参数需新回放目录，`--no-skip`不能覆盖不同身份的历史成功结果。
+不传`--comm-latency-table`仍使用原公式模式；更新默认二进制不会自动选用任何模型的时延表。旧`simai-analytical-1028f6e-frozen`包保留，可用`--analytical-bundle`显式选择作公式回归。仅选择ns-3时不能提供表；双后端时表只影响Analytical。实际表副本、摘要和来源随结果归档，后端失败不能作为完整结果使用。已有成功结果仅在输入身份和归档完整性均匹配时复用；更换表内容、workload、二进制或相关参数需新回放目录，`--no-skip`不能覆盖不同身份的历史成功结果。
 
 ### 6. 集合通信测量（`collective_measurement`）
 

@@ -46,7 +46,7 @@ def default_ns3_bundle() -> Path:
 
 
 def default_analytical_bundle() -> Path:
-    return default_builds_root() / "simai-analytical-1028f6e-frozen"
+    return default_builds_root() / "simai-analytical-239c11b-measured"
 
 
 def default_topology() -> Path:
