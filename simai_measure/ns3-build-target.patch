@@ -1,0 +1,11 @@
+--- a/astra-sim-alibabacloud/build/astra_ns3/build.sh
++++ b/astra-sim-alibabacloud/build/astra_ns3/build.sh
+@@ -67,7 +67,7 @@
+     cd "${NS3_DIR}/simulation"
+     CC='gcc' CXX='g++' 
+     ./ns3 configure -d debug --enable-mtp
+-    ./ns3 build
++    ./ns3 build AstraSimNetwork -j 48
+ 
+     cd "${SCRIPT_DIR:?}"
+ }
